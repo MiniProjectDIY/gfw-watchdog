@@ -11,7 +11,6 @@ import os
 from pathlib import Path
 import signal
 import sys
-import threading
 import time
 from typing import Any
 import urllib.error
@@ -677,15 +676,11 @@ def main() -> int:
     if not cfg.telegram.enabled and (cfg.telegram.bot_token or cfg.telegram.chat_id):
         log.warning("检测到已填写 Telegram 凭据但 telegram.enabled=false，当前不会发送 Telegram 推送")
 
-    stop_event = threading.Event()
-
-    def handle_signal(signum: int, _frame: Any) -> None:
-        log.info("收到退出信号 (%s)，准备停止监控...", signum)
-        stop_event.set()
+    def handle_sigterm(signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt(f"SIGTERM ({signum})")
 
     if hasattr(signal, "SIGTERM"):
-        signal.signal(signal.SIGTERM, handle_signal)
-    signal.signal(signal.SIGINT, handle_signal)
+        signal.signal(signal.SIGTERM, handle_sigterm)
 
     effective_threshold = 1 if cfg.once else cfg.fail_threshold
     proto_desc = f"{cfg.protocol}:{cfg.port}" if cfg.protocol == "TCP" else cfg.protocol
@@ -710,96 +705,97 @@ def main() -> int:
     last_notified_ts = 0.0
     last_status = "ERROR"
 
-    while not stop_event.is_set():
-        try:
-            current_target = cfg.ip or get_public_ip(ipv6=cfg.use_ipv6)
-            if not cfg.ip and cfg.once:
-                log.info("已自动获取本机公网 IP: %s", current_target)
+    try:
+        while True:
+            try:
+                current_target = cfg.ip or get_public_ip(ipv6=cfg.use_ipv6)
+                if not cfg.ip and cfg.once:
+                    log.info("已自动获取本机公网 IP: %s", current_target)
 
-            if last_target_ip and current_target != last_target_ip:
-                log.info("检测到监控目标 IP 已变化: %s -> %s，重置失败计数", last_target_ip, current_target)
-                consecutive_fails = 0
-            last_target_ip = current_target
+                if last_target_ip and current_target != last_target_ip:
+                    log.info("检测到监控目标 IP 已变化: %s -> %s，重置失败计数", last_target_ip, current_target)
+                    consecutive_fails = 0
+                last_target_ip = current_target
 
-            probe = run_probe(
-                target=current_target,
-                port=cfg.port,
-                protocol=cfg.protocol,
-                cn_limit=cfg.cn_limit,
-                token=cfg.globalping_token,
-            )
-            last_status = probe.status
+                probe = run_probe(
+                    target=current_target,
+                    port=cfg.port,
+                    protocol=cfg.protocol,
+                    cn_limit=cfg.cn_limit,
+                    token=cfg.globalping_token,
+                )
+                last_status = probe.status
 
-            is_fail = probe.status == "BLOCKED" or (probe.status == "PARTIAL" and cfg.trigger_on_partial)
-            if is_fail:
-                consecutive_fails += 1
-                log.warning("连续阻断计数: %d / %d", consecutive_fails, effective_threshold)
-                if consecutive_fails >= effective_threshold:
-                    now = time.monotonic()
-                    cooldown = max(0, cfg.change_ip.cooldown_seconds)
+                is_fail = probe.status == "BLOCKED" or (probe.status == "PARTIAL" and cfg.trigger_on_partial)
+                if is_fail:
+                    consecutive_fails += 1
+                    log.warning("连续阻断计数: %d / %d", consecutive_fails, effective_threshold)
+                    if consecutive_fails >= effective_threshold:
+                        now = time.monotonic()
+                        cooldown = max(0, cfg.change_ip.cooldown_seconds)
 
-                    if not cfg.change_ip.url:
-                        should_change = False
-                        action_desc = "未配置换 IP 接口（仅发送告警）"
-                    elif last_change_ts > 0 and (now - last_change_ts) < cooldown:
-                        remain = int(cooldown - (now - last_change_ts))
-                        should_change = False
-                        action_desc = f"处于换 IP 冷却期（剩余 {remain} 秒），本次跳过调用"
-                        log.warning("仍处于换 IP 冷却期，剩余 %d 秒，本次跳过触发", remain)
-                    elif cfg.dry_run:
-                        should_change = True
-                        action_desc = "[DRY-RUN] 演练模式，未实际调用换 IP 接口"
-                    else:
-                        should_change = True
-                        action_desc = "即将调用换 IP 接口自动更换 IP"
+                        if not cfg.change_ip.url:
+                            should_change = False
+                            action_desc = "未配置换 IP 接口（仅发送告警）"
+                        elif last_change_ts > 0 and (now - last_change_ts) < cooldown:
+                            remain = int(cooldown - (now - last_change_ts))
+                            should_change = False
+                            action_desc = f"处于换 IP 冷却期（剩余 {remain} 秒），本次跳过调用"
+                            log.warning("仍处于换 IP 冷却期，剩余 %d 秒，本次跳过触发", remain)
+                        elif cfg.dry_run:
+                            should_change = True
+                            action_desc = "[DRY-RUN] 演练模式，未实际调用换 IP 接口"
+                        else:
+                            should_change = True
+                            action_desc = "即将调用换 IP 接口自动更换 IP"
 
-                    already_notified = (
-                        last_notified_target == current_target
-                        and last_notified_ts > 0
-                        and (now - last_notified_ts) < cooldown
-                    )
-                    if not already_notified:
-                        # 先发送推送告警，避免换 IP 导致本机网卡断连而丢失通知
-                        notify_blocked(
-                            cfg=cfg,
-                            target=current_target,
-                            probe=probe,
-                            consecutive_fails=consecutive_fails,
-                            effective_threshold=effective_threshold,
-                            action_desc=action_desc,
+                        already_notified = (
+                            last_notified_target == current_target
+                            and last_notified_ts > 0
+                            and (now - last_notified_ts) < cooldown
                         )
-                        last_notified_target = current_target
-                        last_notified_ts = now
-                    else:
-                        log.info("目标 %s 在冷却期内已推送过告警，跳过重复发送", current_target)
+                        if not already_notified:
+                            # 先发送推送告警，避免换 IP 导致本机网卡断连而丢失通知
+                            notify_blocked(
+                                cfg=cfg,
+                                target=current_target,
+                                probe=probe,
+                                consecutive_fails=consecutive_fails,
+                                effective_threshold=effective_threshold,
+                                action_desc=action_desc,
+                            )
+                            last_notified_target = current_target
+                            last_notified_ts = now
+                        else:
+                            log.info("目标 %s 在冷却期内已推送过告警，跳过重复发送", current_target)
 
-                    if should_change:
-                        trigger_change_ip(cfg.change_ip, dry_run=cfg.dry_run)
-                        if not cfg.dry_run:
-                            last_change_ts = time.monotonic()
+                        if should_change:
+                            trigger_change_ip(cfg.change_ip, dry_run=cfg.dry_run)
+                            if not cfg.dry_run:
+                                last_change_ts = time.monotonic()
 
-                    if not already_notified or should_change:
-                        consecutive_fails = 0
-            elif probe.status in {"OK", "PARTIAL"}:
-                # 正常（或未开启部分失败触发）时不发送任何推送
-                if consecutive_fails > 0:
-                    log.info("连通恢复，清零失败计数")
-                consecutive_fails = 0
-                if probe.status == "OK" and last_notified_target == current_target:
-                    last_notified_target = ""
+                        if not already_notified or should_change:
+                            consecutive_fails = 0
+                elif probe.status in {"OK", "PARTIAL"}:
+                    # 正常（或未开启部分失败触发）时不发送任何推送
+                    if consecutive_fails > 0:
+                        log.info("连通恢复，清零失败计数")
+                    consecutive_fails = 0
+                    if probe.status == "OK" and last_notified_target == current_target:
+                        last_notified_target = ""
 
-        except Exception as exc:
-            last_status = "ERROR"
-            log.error("本轮检测异常: %s", exc)
+            except Exception as exc:
+                last_status = "ERROR"
+                log.error("本轮检测异常: %s", exc)
 
-        if cfg.once:
-            return once_exit_code(last_status)
+            if cfg.once:
+                return once_exit_code(last_status)
 
-        log.info("等待 %d 秒后进行下一轮检测...", cfg.interval_seconds)
-        stop_event.wait(cfg.interval_seconds)
-
-    log.info("监控进程已退出")
-    return 0
+            log.info("等待 %d 秒后进行下一轮检测...", cfg.interval_seconds)
+            time.sleep(cfg.interval_seconds)
+    except KeyboardInterrupt:
+        log.info("收到中断信号，监控进程已立即退出")
+        return 0
 
 
 if __name__ == "__main__":
