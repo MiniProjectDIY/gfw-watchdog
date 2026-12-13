@@ -1,0 +1,15 @@
+[Unit]
+Description=GFW IP Watchdog & Auto IP Changer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/gfw-watchdog
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/usr/bin/python3 /opt/gfw-watchdog/gfw_ip_watchdog.py -c /opt/gfw-watchdog/config.json
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

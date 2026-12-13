@@ -1,0 +1,10 @@
+[project]
+name = "gfw-watchdog"
+version = "0.1.0"
+description = "基于 Globalping API 的境外服务器连通性检测与自动换 IP 工具"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.uv]
+package = false
